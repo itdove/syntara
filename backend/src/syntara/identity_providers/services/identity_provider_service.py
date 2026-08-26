@@ -127,6 +127,12 @@ class IdentityProviderService(BaseService, SecretConsumerMixin):
         response = IdentityProviderRead.model_validate(provider)
         return await self._populate_response_entries(response)
 
+    async def get_provider_by_name(self, name: str) -> IdentityProvider | None:
+        """Get an identity provider by name, returning the raw DB model."""
+        query = select(IdentityProvider).filter(IdentityProvider.name == name)
+        result = await self.session.exec(query)
+        return result.one_or_none()
+
     @staticmethod
     def _extract_group_mapping_entries(
         configuration: OIDCConfiguration | IdentityProviderConfigurationUpdateTypes,
