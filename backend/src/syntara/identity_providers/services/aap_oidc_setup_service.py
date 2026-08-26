@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 import structlog
+from sqlmodel import select
 
 from syntara.api.constants import OIDC_CALLBACK_PATH
 from syntara.identity_providers.exceptions import (
@@ -20,12 +21,15 @@ from syntara.identity_providers.exceptions import (
     AAPSetupError,
 )
 from syntara.identity_providers.models.identity_provider import (
+    IdentityProvider,
     IdentityProviderCreate,
     IdentityProviderRead,
+    IdentityProviderUpdate,
 )
 from syntara.identity_providers.models.identity_provider_configuration import (
     OIDCClaimMapping,
     OIDCConfiguration,
+    OIDCConfigurationUpdate,
     OIDCIdpType,
 )
 
@@ -143,6 +147,37 @@ class AAPOIDCSetupService:
             ),
         )
 
+        # Check for existing AAP identity provider (idempotent re-setup)
+        result = await self._idp_service.session.exec(
+            select(IdentityProvider).where(IdentityProvider.name == _IDP_NAME)
+        )
+        existing_provider = result.one_or_none()
+
+        if existing_provider:
+            # Update existing provider with new configuration
+            update_config = OIDCConfigurationUpdate(
+                provider_type="oidc",
+                idp_type=provider_create.configuration.idp_type,
+                auto_discovery=provider_create.configuration.auto_discovery,
+                issuer_url=provider_create.configuration.issuer_url,
+                client_id=provider_create.configuration.client_id,
+                client_secret=provider_create.configuration.client_secret,
+                redirect_uri=provider_create.configuration.redirect_uri,
+                scopes=provider_create.configuration.scopes,
+                claim_mapping=provider_create.configuration.claim_mapping,
+                group_jmespath_expression=provider_create.configuration.group_jmespath_expression,
+                aap_role_mapping_enabled=provider_create.configuration.aap_role_mapping_enabled,
+                enable_rp_initiated_logout=provider_create.configuration.enable_rp_initiated_logout,
+                allow_all_authenticated=provider_create.configuration.allow_all_authenticated,
+                disable_tls_verify=provider_create.configuration.disable_tls_verify,
+            )
+            provider_update = IdentityProviderUpdate(
+                description=provider_create.description,
+                configuration=update_config,
+            )
+            logger.info("Updating existing AAP identity provider", provider_id=str(existing_provider.id))
+            return await self._idp_service.update_provider(existing_provider.id, provider_update)
+
         return await self._idp_service.create_provider(provider_create)
 
     def _build_post_logout_redirect_uris(self) -> str:
@@ -213,6 +248,24 @@ class AAPOIDCSetupService:
             "app_url": self._settings.jwt_issuer,
         }
 
+        # Delete existing OAuth2 app if present (idempotent re-setup)
+        existing = await self._aap_get(
+            client, url, auth,
+            params={"name": oauth2_app_name},
+            extra_headers=extra_headers,
+        )
+        existing_results = existing.get("results", [])
+        if existing_results:
+            existing_id = existing_results[0].get("id")
+            if existing_id:
+                delete_url = f"{aap_url}{_AAP_API_PREFIX}/applications/{existing_id}/"
+                await self._aap_delete(client, delete_url, auth, extra_headers=extra_headers)
+                logger.info(
+                    "Deleted existing OAuth2 application on AAP for re-setup",
+                    app_name=oauth2_app_name,
+                    app_id=existing_id,
+                )
+
         data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
 
         client_id = data.get("client_id")
@@ -255,6 +308,17 @@ class AAPOIDCSetupService:
         response = await self._send_request(client, "POST", url, auth, json_body=body, extra_headers=extra_headers)
         self._raise_for_aap_status(response)
         return self._parse_json(response)
+
+    async def _aap_delete(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        auth: httpx.BasicAuth | None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        """Execute authenticated DELETE against AAP."""
+        response = await self._send_request(client, "DELETE", url, auth, extra_headers=extra_headers)
+        self._raise_for_aap_status(response)
 
     @staticmethod
     async def _send_request(
