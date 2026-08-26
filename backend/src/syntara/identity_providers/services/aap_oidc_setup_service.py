@@ -22,10 +22,12 @@ from syntara.identity_providers.exceptions import (
 from syntara.identity_providers.models.identity_provider import (
     IdentityProviderCreate,
     IdentityProviderRead,
+    IdentityProviderUpdate,
 )
 from syntara.identity_providers.models.identity_provider_configuration import (
     OIDCClaimMapping,
     OIDCConfiguration,
+    OIDCConfigurationUpdate,
     OIDCIdpType,
 )
 
@@ -143,6 +145,33 @@ class AAPOIDCSetupService:
             ),
         )
 
+        existing = await self._idp_service.get_provider_by_name(_IDP_NAME)
+        if existing is not None:
+            logger.info("Updating existing AAP OIDC identity provider", provider_name=_IDP_NAME)
+            config = provider_create.configuration
+            provider_update = IdentityProviderUpdate(
+                name=provider_create.name,
+                description=provider_create.description,
+                configuration=OIDCConfigurationUpdate(
+                    idp_type=config.idp_type,
+                    auto_discovery=config.auto_discovery,
+                    issuer_url=config.issuer_url,
+                    client_id=config.client_id,
+                    client_secret=config.client_secret,
+                    redirect_uri=config.redirect_uri,
+                    scopes=config.scopes,
+                    claim_mapping=config.claim_mapping,
+                    group_jmespath_expression=config.group_jmespath_expression,
+                    aap_role_mapping_enabled=config.aap_role_mapping_enabled,
+                    enable_rp_initiated_logout=config.enable_rp_initiated_logout,
+                    allow_all_authenticated=config.allow_all_authenticated,
+                    disable_tls_verify=config.disable_tls_verify,
+                ),
+                enabled=True,
+            )
+            return await self._idp_service.update_provider(existing.id, provider_update)
+
+        logger.info("Creating new AAP OIDC identity provider", provider_name=_IDP_NAME)
         return await self._idp_service.create_provider(provider_create)
 
     def _build_post_logout_redirect_uris(self) -> str:
@@ -213,7 +242,25 @@ class AAPOIDCSetupService:
             "app_url": self._settings.jwt_issuer,
         }
 
-        data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+        try:
+            data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+        except AAPSetupError as e:
+            if "already exists" not in str(e):
+                raise
+            logger.info(
+                "Replacing existing OAuth2 application on AAP",
+                app_name=oauth2_app_name,
+                aap_host=urlparse(aap_url).hostname,
+            )
+            existing = await self._aap_get(
+                client, url, auth, params={"name": oauth2_app_name}, extra_headers=extra_headers
+            )
+            existing_results = existing.get("results", [])
+            if not existing_results:
+                raise
+            existing_app_id = existing_results[0]["id"]
+            await self._aap_delete(client, f"{url}{existing_app_id}/", auth, extra_headers=extra_headers)
+            data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
 
         client_id = data.get("client_id")
         client_secret = data.get("client_secret")
@@ -255,6 +302,17 @@ class AAPOIDCSetupService:
         response = await self._send_request(client, "POST", url, auth, json_body=body, extra_headers=extra_headers)
         self._raise_for_aap_status(response)
         return self._parse_json(response)
+
+    async def _aap_delete(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        auth: httpx.BasicAuth | None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        """Execute authenticated DELETE against AAP, expecting HTTP 204."""
+        response = await self._send_request(client, "DELETE", url, auth, extra_headers=extra_headers)
+        self._raise_for_aap_status(response)
 
     @staticmethod
     async def _send_request(
