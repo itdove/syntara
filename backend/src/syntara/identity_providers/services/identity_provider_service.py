@@ -127,6 +127,17 @@ class IdentityProviderService(BaseService, SecretConsumerMixin):
         response = IdentityProviderRead.model_validate(provider)
         return await self._populate_response_entries(response)
 
+    async def get_provider_by_name(self, name: str) -> IdentityProviderRead:
+        """Get an identity provider by name, raising IdentityProviderNotFoundError if not found."""
+        query = select(IdentityProvider).filter(IdentityProvider.name == name)
+        result = await self.session.exec(query)
+        provider = result.one_or_none()
+        if not provider:
+            msg = f"Identity provider '{name}' not found"
+            raise IdentityProviderNotFoundError(msg)
+        response = IdentityProviderRead.model_validate(provider)
+        return await self._populate_response_entries(response)
+
     @staticmethod
     def _extract_group_mapping_entries(
         configuration: OIDCConfiguration | IdentityProviderConfigurationUpdateTypes,

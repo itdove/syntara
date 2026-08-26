@@ -18,14 +18,17 @@ from syntara.identity_providers.exceptions import (
     AAPAuthenticationError,
     AAPConnectionError,
     AAPSetupError,
+    IdentityProviderNotFoundError,
 )
 from syntara.identity_providers.models.identity_provider import (
     IdentityProviderCreate,
     IdentityProviderRead,
+    IdentityProviderUpdate,
 )
 from syntara.identity_providers.models.identity_provider_configuration import (
     OIDCClaimMapping,
     OIDCConfiguration,
+    OIDCConfigurationUpdate,
     OIDCIdpType,
 )
 
@@ -143,7 +146,35 @@ class AAPOIDCSetupService:
             ),
         )
 
-        return await self._idp_service.create_provider(provider_create)
+        try:
+            existing = await self._idp_service.get_provider_by_name(_IDP_NAME)
+        except IdentityProviderNotFoundError:
+            return await self._idp_service.create_provider(provider_create)
+
+        configuration = provider_create.configuration
+        return await self._idp_service.update_provider(
+            existing.id,
+            IdentityProviderUpdate(
+                name=provider_create.name,
+                description=provider_create.description,
+                configuration=OIDCConfigurationUpdate(
+                    provider_type=configuration.provider_type,
+                    idp_type=configuration.idp_type,
+                    auto_discovery=configuration.auto_discovery,
+                    issuer_url=configuration.issuer_url,
+                    client_id=configuration.client_id,
+                    client_secret=configuration.client_secret,
+                    redirect_uri=configuration.redirect_uri,
+                    scopes=configuration.scopes,
+                    claim_mapping=configuration.claim_mapping,
+                    group_jmespath_expression=configuration.group_jmespath_expression,
+                    aap_role_mapping_enabled=configuration.aap_role_mapping_enabled,
+                    enable_rp_initiated_logout=configuration.enable_rp_initiated_logout,
+                    allow_all_authenticated=configuration.allow_all_authenticated,
+                    disable_tls_verify=configuration.disable_tls_verify,
+                ),
+            ),
+        )
 
     def _build_post_logout_redirect_uris(self) -> str:
         """Build the post-logout redirect URIs for the AAP OAuth2 app.
@@ -213,7 +244,28 @@ class AAPOIDCSetupService:
             "app_url": self._settings.jwt_issuer,
         }
 
-        data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+        try:
+            data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+        except AAPSetupError as e:
+            if "already exists" not in str(e):
+                raise
+            existing = await self._aap_get(
+                client, url, auth, params={"name": oauth2_app_name}, extra_headers=extra_headers
+            )
+            results = existing.get("results", [])
+            app_id = results[0]["id"]
+            delete_response = await self._send_request(
+                client, "DELETE", f"{url}{app_id}/", auth, extra_headers=extra_headers
+            )
+            if delete_response.status_code >= HTTPStatus.BAD_REQUEST:
+                msg = f"Failed to delete existing OAuth2 application '{oauth2_app_name}' on AAP"
+                raise AAPSetupError(msg) from e
+            data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+            logger.info(
+                "Replaced existing OAuth2 application on AAP",
+                app_name=oauth2_app_name,
+                aap_host=urlparse(aap_url).hostname,
+            )
 
         client_id = data.get("client_id")
         client_secret = data.get("client_secret")
