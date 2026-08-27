@@ -18,14 +18,18 @@ from syntara.identity_providers.exceptions import (
     AAPAuthenticationError,
     AAPConnectionError,
     AAPSetupError,
+    IdentityProviderError,
+    IdentityProviderNameConflictError,
 )
 from syntara.identity_providers.models.identity_provider import (
     IdentityProviderCreate,
     IdentityProviderRead,
+    IdentityProviderUpdate,
 )
 from syntara.identity_providers.models.identity_provider_configuration import (
     OIDCClaimMapping,
     OIDCConfiguration,
+    OIDCConfigurationUpdate,
     OIDCIdpType,
 )
 
@@ -143,7 +147,7 @@ class AAPOIDCSetupService:
             ),
         )
 
-        return await self._idp_service.create_provider(provider_create)
+        return await self._create_or_update_provider(provider_create)
 
     def _build_post_logout_redirect_uris(self) -> str:
         """Build the post-logout redirect URIs for the AAP OAuth2 app.
@@ -213,7 +217,13 @@ class AAPOIDCSetupService:
             "app_url": self._settings.jwt_issuer,
         }
 
-        data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+        try:
+            data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
+        except AAPSetupError as exc:
+            if "already exists" not in str(exc):
+                raise
+            await self._delete_existing_oauth2_app(client, aap_url, auth, oauth2_app_name, organization_id, extra_headers)
+            data = await self._aap_post(client, url, auth, body, extra_headers=extra_headers)
 
         client_id = data.get("client_id")
         client_secret = data.get("client_secret")
@@ -229,6 +239,82 @@ class AAPOIDCSetupService:
         )
 
         return client_id, client_secret
+
+    async def _delete_existing_oauth2_app(
+        self,
+        client: httpx.AsyncClient,
+        aap_url: str,
+        auth: httpx.BasicAuth | None,
+        app_name: str,
+        organization_id: int,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        """Delete an existing OAuth2 application on AAP by name."""
+        list_url = f"{aap_url}{_AAP_API_PREFIX}/applications/"
+        data = await self._aap_get(
+            client, list_url, auth,
+            params={"name": app_name, "organization": str(organization_id)},
+            extra_headers=extra_headers,
+        )
+        results = data.get("results", [])
+        if not results:
+            raise AAPSetupError("OAuth2 application duplicate reported but not found on AAP")
+        app_id = results[0].get("id")
+        if not app_id:
+            raise AAPSetupError("OAuth2 application entry missing 'id' field")
+        response = await self._send_request(
+            client, "DELETE", f"{list_url}{app_id}/", auth, extra_headers=extra_headers,
+        )
+        if response.status_code >= 400:
+            self._raise_for_aap_status(response)
+        logger.info(
+            "Deleted existing OAuth2 application on AAP",
+            app_name=app_name,
+            app_id=app_id,
+        )
+
+    async def _create_or_update_provider(
+        self, provider_create: IdentityProviderCreate,
+    ) -> IdentityProviderRead:
+        """Create a new identity provider, or update if one with the same name exists."""
+        try:
+            return await self._idp_service.create_provider(provider_create)
+        except IdentityProviderNameConflictError:
+            pass
+
+        results = await self._idp_service.list_providers(
+            query_params_items=[("name", provider_create.name)],
+        )
+        if not results:
+            raise IdentityProviderError("Identity provider duplicate reported but not found")
+        existing = results[0]
+
+        cfg = provider_create.configuration
+        config_update = OIDCConfigurationUpdate(
+            idp_type=cfg.idp_type,
+            auto_discovery=cfg.auto_discovery,
+            issuer_url=cfg.issuer_url,
+            client_id=cfg.client_id,
+            client_secret=cfg.client_secret,
+            redirect_uri=cfg.redirect_uri,
+            scopes=cfg.scopes,
+            claim_mapping=cfg.claim_mapping,
+            group_jmespath_expression=cfg.group_jmespath_expression,
+            aap_role_mapping_enabled=cfg.aap_role_mapping_enabled,
+            enable_rp_initiated_logout=cfg.enable_rp_initiated_logout,
+            allow_all_authenticated=cfg.allow_all_authenticated,
+            disable_tls_verify=cfg.disable_tls_verify,
+        )
+        update = IdentityProviderUpdate(
+            description=provider_create.description,
+            configuration=config_update,
+        )
+        logger.info(
+            "Updating existing identity provider",
+            provider_name=provider_create.name,
+            provider_id=existing.id,
+        )
+        return await self._idp_service.update_provider(existing.id, update)
 
     async def _aap_get(
         self,
