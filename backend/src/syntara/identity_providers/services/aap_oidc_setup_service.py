@@ -22,10 +22,12 @@ from syntara.identity_providers.exceptions import (
 from syntara.identity_providers.models.identity_provider import (
     IdentityProviderCreate,
     IdentityProviderRead,
+    IdentityProviderUpdate,
 )
 from syntara.identity_providers.models.identity_provider_configuration import (
     OIDCClaimMapping,
     OIDCConfiguration,
+    OIDCConfigurationUpdate,
     OIDCIdpType,
 )
 
@@ -116,6 +118,7 @@ class AAPOIDCSetupService:
             timeout=30.0,
         ) as client:
             org_id = await self._resolve_organization(client, aap_url, auth, request.organization, auth_headers)
+            await self._delete_existing_oauth2_app(client, aap_url, auth, auth_headers)
             client_id, client_secret = await self._create_oauth2_app(
                 client, aap_url, auth, redirect_uri, org_id, auth_headers
             )
@@ -143,6 +146,29 @@ class AAPOIDCSetupService:
             ),
         )
 
+        existing_id = await self._idp_service.get_provider_id_by_name(_IDP_NAME)
+        if existing_id is not None:
+            provider_update = IdentityProviderUpdate(
+                name=provider_create.name,
+                description=provider_create.description,
+                configuration=OIDCConfigurationUpdate(
+                    provider_type="oidc",
+                    idp_type=OIDCIdpType.AAP,
+                    auto_discovery=True,
+                    issuer_url=issuer_url,
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    redirect_uri=redirect_uri,
+                    scopes=_AAP_SCOPES,
+                    claim_mapping=OIDCClaimMapping(),
+                    group_jmespath_expression=_AAP_GROUP_JMESPATH,
+                    aap_role_mapping_enabled=True,
+                    enable_rp_initiated_logout=True,
+                    allow_all_authenticated=False,
+                    disable_tls_verify=request.insecure_skip_tls_verify,
+                ),
+            )
+            return await self._idp_service.update_provider(existing_id, provider_update)
         return await self._idp_service.create_provider(provider_create)
 
     def _build_post_logout_redirect_uris(self) -> str:
@@ -187,6 +213,49 @@ class AAPOIDCSetupService:
         except (KeyError, TypeError, ValueError) as e:
             msg = f"Failed to parse organization '{org_name}' from AAP response"
             raise AAPSetupError(msg) from e
+
+    async def _delete_existing_oauth2_app(
+        self,
+        client: httpx.AsyncClient,
+        aap_url: str,
+        auth: httpx.BasicAuth | None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        """Delete existing OAuth2 application on AAP if one exists with our product name."""
+        oauth2_app_name = self._settings.product_name
+        url = f"{aap_url}{_AAP_API_PREFIX}/applications/"
+        try:
+            data = await self._aap_get(
+                client, url, auth, params={"name": oauth2_app_name}, extra_headers=extra_headers
+            )
+        except (AAPSetupError, AAPConnectionError):
+            # If we can't list apps, proceed with create — it will fail if a duplicate exists
+            return
+
+        results = data.get("results", [])
+        if not results:
+            return
+
+        app_id = results[0].get("id")
+        if app_id is None:
+            return
+
+        delete_url = f"{aap_url}{_AAP_API_PREFIX}/applications/{app_id}/"
+        try:
+            response = await self._send_request(
+                client, "DELETE", delete_url, auth, extra_headers=extra_headers
+            )
+            if response.status_code < 300:
+                logger.info(
+                    "Deleted existing OAuth2 application on AAP for idempotent setup",
+                    app_name=oauth2_app_name,
+                    app_id=app_id,
+                )
+        except (AAPSetupError, AAPConnectionError):
+            logger.warning(
+                "Failed to delete existing OAuth2 app on AAP, will attempt create anyway",
+                app_name=oauth2_app_name,
+            )
 
     async def _create_oauth2_app(
         self,

@@ -127,6 +127,22 @@ class IdentityProviderService(BaseService, SecretConsumerMixin):
         response = IdentityProviderRead.model_validate(provider)
         return await self._populate_response_entries(response)
 
+    async def get_provider_by_name(self, name: str) -> IdentityProviderRead | None:
+        """Get an identity provider by name, or None if it does not exist."""
+        query = select(IdentityProvider).filter(IdentityProvider.name == name)
+        result = await self.session.exec(query)
+        provider = result.one_or_none()
+        if not provider:
+            return None
+        response = IdentityProviderRead.model_validate(provider)
+        return await self._populate_response_entries(response)
+
+    async def get_provider_id_by_name(self, name: str) -> UUID | None:
+        """Get an identity provider's ID by name, or None if it does not exist."""
+        query = select(IdentityProvider.id).filter(IdentityProvider.name == name)
+        result = await self.session.exec(query)
+        return result.one_or_none()
+
     @staticmethod
     def _extract_group_mapping_entries(
         configuration: OIDCConfiguration | IdentityProviderConfigurationUpdateTypes,
